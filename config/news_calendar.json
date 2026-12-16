@@ -1,0 +1,7 @@
+{
+  "events": [
+    {"name": "FOMC", "ts": 0, "window_minutes": 120},
+    {"name": "CPI", "ts": 0, "window_minutes": 60},
+    {"name": "NFP", "ts": 0, "window_minutes": 60}
+  ]
+}

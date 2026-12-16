@@ -1,0 +1,16 @@
+[Unit]
+Description=Binance Sentiment Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=botsvc
+WorkingDirectory=/opt/sentiment-bot
+EnvironmentFile=/opt/sentiment-bot/.env
+ExecStart=/opt/sentiment-bot/venv/bin/python /opt/sentiment-bot/main.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

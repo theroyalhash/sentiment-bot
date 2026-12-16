@@ -1,0 +1,42 @@
+from functools import lru_cache
+from typing import List
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    telegram_bot_token: str = ""
+    telegram_chat_id: int = 0
+
+    watchlist: str = "NVDAUSDT,QQQUSDT,SPYUSDT,XAUUSDT,CLUSDT"
+    period: str = "1h"
+    zscore_window_days: int = 60
+    zscore_threshold: float = 2.0
+    extreme_persist_periods: int = 2
+    score_threshold_full: int = 3
+    score_threshold_ratio_only: int = 4
+    cooldown_hours: int = 6
+    news_blackout: bool = True
+    forward_return_horizons: str = "4h,12h,24h"
+
+    binance_base_url: str = "https://fapi.binance.com"
+    db_path: str = "data/bot.db"
+    log_path: str = "logs/bot.log"
+    news_calendar_path: str = "config/news_calendar.json"
+    cycle_minutes: int = 15
+    watchdog_missed_cycles: int = 3
+
+    @property
+    def symbols(self) -> List[str]:
+        return [s.strip().upper() for s in self.watchlist.split(",") if s.strip()]
+
+    @property
+    def horizons(self) -> List[str]:
+        return [h.strip() for h in self.forward_return_horizons.split(",") if h.strip()]
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
