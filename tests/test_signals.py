@@ -23,9 +23,12 @@ def settings(**kw):
     return SimpleNamespace(**base)
 
 
-def make_data(side="short", rsi_zone=True, funding=None, oi_jump=0.01, spike_last_candle=False):
+def make_data(side="short", rsi_zone=True, funding=None, oi_jump=0.01, spike_last_candle=False,
+              whales="against_crowd"):
     """side=short: толпа перегрета в лонг, цена перекуплена, затем откат на 4h.
-    side=long: зеркально."""
+    side=long: зеркально.
+    whales=against_crowd: киты менее бычьи (для short) / менее медвежьи (для long), чем толпа.
+    whales=with_crowd: киты ещё более на стороне толпы (дивергенция смотрит в другую сторону)."""
     rs = np.random.RandomState(1)
     ts = [1_700_000_000_000 + i * HOUR * 1000 for i in range(N)]
     sign = 1 if side == "short" else -1
@@ -33,7 +36,8 @@ def make_data(side="short", rsi_zone=True, funding=None, oi_jump=0.01, spike_las
     g = 2.0 + rs.normal(0, 0.01, N)
     g[-3:] = 2.0 + sign * 0.15
     top = g * (1.0 + rs.normal(0, 0.003, N))
-    top[-3:] = g[-3:] * (1 + sign * 0.25)
+    whale_sign = -sign if whales == "against_crowd" else sign
+    top[-3:] = g[-3:] * (1 + whale_sign * 0.25)
 
     oi = 1000 + rs.normal(0, 0.5, N)
     oi[-1] = oi[-5] * (1 + oi_jump)
@@ -61,11 +65,13 @@ def test_short_signal_all_pillars():
     assert d.direction == "short"
     assert d.score == 4
     assert all(d.pillars.values())
+    assert d.detail["z_divergence"] < -2
 
 
 def test_long_signal_mirror():
     d = SignalEngine(settings()).evaluate("NVDAUSDT", make_data("long"), now=1)
     assert d is not None and d.direction == "long" and d.score == 4
+    assert d.detail["z_divergence"] > 2
 
 
 def test_overbought_rsi_never_gives_long():
@@ -83,6 +89,29 @@ def test_overbought_with_crowd_short_has_no_ratio_pillar():
     d = SignalEngine(settings(score_threshold_full=1)).evaluate("NVDAUSDT", data, now=1)
     assert d is not None and d.direction == "short"
     assert d.pillars["ratio_extreme"] is False
+
+
+def test_short_with_bullish_whales_has_no_ratio_pillar():
+    data = make_data("short", whales="with_crowd")
+    d = SignalEngine(settings()).evaluate("SPYUSDT", data, now=1)
+    assert d is not None and d.direction == "short"
+    assert d.detail["z_divergence"] > 2
+    assert d.pillars["ratio_extreme"] is False
+    assert d.score == 3
+
+
+def test_long_with_bearish_whales_has_no_ratio_pillar():
+    data = make_data("long", whales="with_crowd")
+    d = SignalEngine(settings()).evaluate("SPYUSDT", data, now=1)
+    assert d is not None and d.direction == "long"
+    assert d.detail["z_divergence"] < -2
+    assert d.pillars["ratio_extreme"] is False
+    assert d.score == 3
+
+
+def test_bullish_whales_block_signal_when_other_pillar_fails():
+    data = make_data("short", whales="with_crowd", oi_jump=0.0002)
+    assert SignalEngine(settings()).evaluate("SPYUSDT", data, now=1) is None
 
 
 def test_neutral_rsi_no_signal():

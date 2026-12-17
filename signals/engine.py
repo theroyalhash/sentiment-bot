@@ -75,7 +75,12 @@ class SignalEngine:
         crowd_long = z_glob > 0
         crowd_matches = (direction == "short") == crowd_long
 
-        ratio_pillar = bool(persistent_extreme(zs, s.zscore_threshold, persist) and crowd_matches)
+        # Киты против толпы: для SHORT дивергенция top/global должна быть экстремально ОТРИЦАТЕЛЬНОЙ
+        # (киты менее бычьи, чем толпа), для LONG — экстремально ПОЛОЖИТЕЛЬНОЙ.
+        div_side_ok = (z_div < 0) if direction == "short" else (z_div > 0)
+        ratio_pillar = bool(
+            persistent_extreme(zs, s.zscore_threshold, persist) and div_side_ok and crowd_matches
+        )
 
         fh = data.get("funding_hist") or []
         funding = fh[-1] if fh else 0.0
