@@ -1,5 +1,7 @@
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command
+from aiogram.types import (InlineKeyboardButton, InlineKeyboardMarkup,
+                           KeyboardButton, ReplyKeyboardMarkup)
 
 TV_INTERVAL = {
     "1m": "1", "5m": "5", "15m": "15", "30m": "30",
@@ -10,6 +12,19 @@ TV_INTERVAL = {
 def tv_link(symbol, period="1h"):
     interval = TV_INTERVAL.get(period, "60")
     return f"https://www.tradingview.com/chart/?symbol=BINANCE:{symbol}&interval={interval}"
+
+
+def main_keyboard():
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="📊 Статус"), KeyboardButton(text="📒 Журнал")],
+            [KeyboardButton(text="📈 Ratio"), KeyboardButton(text="➕ В вотчлист"),
+             KeyboardButton(text="➖ Из вотчлиста")],
+            [KeyboardButton(text="❓ Помощь")],
+        ],
+        resize_keyboard=True,
+        input_field_placeholder="Выберите действие или введите /ratio TICKER",
+    )
 
 
 def format_alert(symbol, tf, decision):
@@ -37,53 +52,138 @@ def _fmt(v):
 def build_router(settings, storage, watch_state):
     router = Router()
 
-    @router.message(Command("start"))
-    async def start(msg):
-        await msg.answer("Binance Sentiment Bot запущен. /status /ratio /watch /unwatch /journal")
+    async def _start(msg):
+        await msg.answer(
+            "Binance Sentiment Bot запущен.\n"
+            "Пользуйтесь кнопками ниже или командами в меню /.",
+            reply_markup=main_keyboard(),
+        )
 
-    @router.message(Command("status"))
-    async def status(msg):
-        await msg.answer(f"Тикеров в watchlist: {len(watch_state['symbols'])}")
+    async def _help(msg):
+        await msg.answer(
+            "Доступные действия:\n"
+            "📊 /status — статус и список тикеров\n"
+            "📈 /ratio TICKER — ratio по тикеру\n"
+            "➕ /watch TICKER — добавить тикер\n"
+            "➖ /unwatch TICKER — удалить тикер\n"
+            "📒 /journal — статистика forward return\n",
+            reply_markup=main_keyboard(),
+        )
 
-    @router.message(Command("ratio"))
-    async def ratio(msg):
-        parts = msg.text.split()
-        if len(parts) < 2:
-            await msg.answer("Использование: /ratio NVDAUSDT")
-            return
-        symbol = parts[1].upper()
+    async def _status(msg):
+        symbols = ", ".join(sorted(watch_state["symbols"])) or "пусто"
+        await msg.answer(f"Активных тикеров: {len(watch_state['symbols'])}\n{symbols}")
+
+    async def _ratio(msg, symbol=None):
+        if symbol is None:
+            parts = msg.text.split()
+            if len(parts) < 2:
+                await msg.answer("Укажите тикер, например: /ratio NVDAUSDT")
+                return
+            symbol = parts[1]
+        symbol = symbol.upper()
         rows = storage.recent_divergence(symbol, settings.period, 2)
         if not rows:
-            await msg.answer(f"Нет данных по {symbol}")
+            await msg.answer(f"Нет данных по {symbol}. Проверьте тикер или подождите первый цикл.")
             return
         g, t = rows[-1]
-        await msg.answer(f"{symbol}: global={g:.3f} top_position={t:.3f}" if t else f"{symbol}: global={g:.3f}")
+        g_pct = g / (1 + g) * 100 if g else None
+        lines = [f"<b>{symbol}</b> · {settings.period}"]
+        if g:
+            lines.append(f"Global ratio: {g:.3f} ({g_pct:.1f}% long)")
+        if t:
+            t_pct = t / (1 + t) * 100
+            div = t / g if g else None
+            lines.append(f"Top position: {t:.3f} ({t_pct:.1f}% long)")
+            if div:
+                lines.append(f"Divergence top/global: {div:.3f}")
+        await msg.answer("\n".join(lines))
 
-    @router.message(Command("watch"))
-    async def watch(msg):
-        parts = msg.text.split()
-        if len(parts) < 2:
-            await msg.answer("Использование: /watch NVDAUSDT")
-            return
-        watch_state["symbols"].add(parts[1].upper())
-        await msg.answer(f"Добавлен {parts[1].upper()}")
+    async def _watch(msg, symbol=None):
+        if symbol is None:
+            parts = msg.text.split()
+            if len(parts) < 2:
+                await msg.answer("Чтобы добавить тикер: /watch NVDAUSDT")
+                return
+            symbol = parts[1]
+        symbol = symbol.upper()
+        watch_state["symbols"].add(symbol)
+        await msg.answer(f"✅ {symbol} добавлен в вотчлист (сейчас {len(watch_state['symbols'])} тикеров).")
 
-    @router.message(Command("unwatch"))
-    async def unwatch(msg):
-        parts = msg.text.split()
-        if len(parts) < 2:
-            await msg.answer("Использование: /unwatch NVDAUSDT")
-            return
-        watch_state["symbols"].discard(parts[1].upper())
-        await msg.answer(f"Удалён {parts[1].upper()}")
+    async def _unwatch(msg, symbol=None):
+        if symbol is None:
+            parts = msg.text.split()
+            if len(parts) < 2:
+                await msg.answer("Чтобы удалить тикер: /unwatch NVDAUSDT")
+                return
+            symbol = parts[1]
+        symbol = symbol.upper()
+        if symbol in watch_state["symbols"]:
+            watch_state["symbols"].discard(symbol)
+            await msg.answer(f"➖ {symbol} удалён из вотчлиста.")
+        else:
+            await msg.answer(f"{symbol} нет в вотчлисте.")
 
-    @router.message(Command("journal"))
-    async def journal(msg):
+    async def _journal(msg):
         stats = storage.journal_stats()
         if not stats:
-            await msg.answer("Журнал пока пуст.")
+            await msg.answer("Журнал пока пуст. Статистика появится после первых сигналов.")
             return
-        text = "\n".join(f"{h}: n={n}, avg={avg:.4f}" for h, n, avg in stats)
-        await msg.answer(text)
+        lines = ["<b>Forward return по горизонтам</b>"]
+        for h, n, avg in stats:
+            lines.append(f"{h}: сделок {n}, средний {avg:+.4f}")
+        await msg.answer("\n".join(lines))
+
+    @router.message(Command("start"))
+    async def c_start(msg):
+        await _start(msg)
+
+    @router.message(Command("help"))
+    async def c_help(msg):
+        await _help(msg)
+
+    @router.message(Command("status"))
+    async def c_status(msg):
+        await _status(msg)
+
+    @router.message(Command("ratio"))
+    async def c_ratio(msg):
+        await _ratio(msg)
+
+    @router.message(Command("watch"))
+    async def c_watch(msg):
+        await _watch(msg)
+
+    @router.message(Command("unwatch"))
+    async def c_unwatch(msg):
+        await _unwatch(msg)
+
+    @router.message(Command("journal"))
+    async def c_journal(msg):
+        await _journal(msg)
+
+    @router.message(F.text == "📊 Статус")
+    async def b_status(msg):
+        await _status(msg)
+
+    @router.message(F.text == "📒 Журнал")
+    async def b_journal(msg):
+        await _journal(msg)
+
+    @router.message(F.text == "📈 Ratio")
+    async def b_ratio(msg):
+        await msg.answer("Введите: /ratio NVDAUSDT")
+
+    @router.message(F.text == "➕ В вотчлист")
+    async def b_watch(msg):
+        await msg.answer("Введите: /watch NVDAUSDT")
+
+    @router.message(F.text == "➖ Из вотчлиста")
+    async def b_unwatch(msg):
+        await msg.answer("Введите: /unwatch NVDAUSDT")
+
+    @router.message(F.text == "❓ Помощь")
+    async def b_help(msg):
+        await _help(msg)
 
     return router

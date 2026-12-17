@@ -5,7 +5,7 @@ import time
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import (BotCommand, InlineKeyboardButton, InlineKeyboardMarkup)
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from config.settings import get_settings
@@ -105,6 +105,16 @@ async def main():
     dp = Dispatcher()
     watch_state = {"symbols": set(s.symbols)}
     dp.include_router(build_router(s, storage, watch_state))
+
+    await bot.set_my_commands([
+        BotCommand(command="start", description="Запуск и меню"),
+        BotCommand(command="status", description="Статус и список тикеров"),
+        BotCommand(command="ratio", description="Ratio по тикеру"),
+        BotCommand(command="watch", description="Добавить тикер"),
+        BotCommand(command="unwatch", description="Удалить тикер"),
+        BotCommand(command="journal", description="Статистика журнала"),
+        BotCommand(command="help", description="Помощь"),
+    ])
 
     ctx = {"settings": s, "storage": storage, "client": client,
            "engine": engine, "bot": bot, "watchdog": watchdog,
