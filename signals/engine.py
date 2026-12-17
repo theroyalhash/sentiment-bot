@@ -1,10 +1,9 @@
 import json
 import time
 from dataclasses import dataclass
-from typing import Optional
 
-from features.engine import (aligned_divergence, oi_change, pct_long,
-                             persistent_extreme, price_setup, zscore_last)
+from features.engine import (PERIOD_SECONDS, aligned_divergence, pct_change,
+                             persistent_extreme, rolling_z_last, rsi, zscore_last)
 
 
 @dataclass
@@ -29,6 +28,8 @@ class NewsCalendar:
     def blackout(self, now):
         for e in self.events:
             ts = e.get("ts", 0)
+            if not ts:
+                continue
             window = e.get("window_minutes", 60) * 60
             if abs(now - ts) <= window:
                 return True
@@ -36,75 +37,100 @@ class NewsCalendar:
 
 
 class SignalEngine:
+    """Направление задаёт ценовой сетап: перекупленность -> SHORT, перепроданность -> LONG.
+    Остальные столпы подтверждают, что толпа и деньги стоят по другую сторону."""
+
     def __init__(self, settings):
         self.s = settings
         self.news = NewsCalendar(settings.news_calendar_path)
 
-    def evaluate(self, symbol, data, history_div, now=None):
+    def evaluate(self, symbol, data, now=None):
+        s = self.s
         now = now or int(time.time())
 
-        setup = price_setup([c for _, c in data["klines"]])
-        if not setup["active"]:
+        closes = [c for _, c in data["klines"][:-1]]  # последняя свеча не закрыта
+        if len(closes) < 20:
+            return None
+        rsi_value = rsi(closes)
+        if rsi_value >= s.rsi_overbought:
+            direction = "short"
+        elif rsi_value <= s.rsi_oversold:
+            direction = "long"
+        else:
             return None
 
         div = aligned_divergence(data["top_position"], data["global"])
+        if len(div) < s.min_history_points:
+            return None
         div_vals = [d for _, d in div]
-        z_div = zscore_last(div_vals)
-        persist = self.s.extreme_persist_periods
+        glob_vals = [v for _, v in data["global"]]
 
-        crowd_long = (pct_long(div_vals[-1]) or 0.5) > 0.5
-        direction = "short" if crowd_long else "long"
+        period_s = PERIOD_SECONDS.get(s.period, 3600)
+        window = max(2, int(s.zscore_window_days * 86400 / period_s))
+        persist = s.extreme_persist_periods
 
-        ratio_extreme = (
-            abs(z_div) > self.s.zscore_threshold
-            and persistent_extreme(
-                [zscore_last(div_vals[: i + 1]) for i in range(len(div_vals))][-persist:],
-                self.s.zscore_threshold, persist)
-            and len(div) >= persist
+        zs = rolling_z_last(div_vals, window, persist)
+        z_div = zs[-1]
+        z_glob = zscore_last(glob_vals[-window:])
+        crowd_long = z_glob > 0
+        crowd_matches = (direction == "short") == crowd_long
+
+        ratio_pillar = bool(persistent_extreme(zs, s.zscore_threshold, persist) and crowd_matches)
+
+        fh = data.get("funding_hist") or []
+        funding = fh[-1] if fh else 0.0
+        funding_z = zscore_last(fh) if len(fh) >= 10 else 0.0
+        funding_pillar = bool(
+            len(fh) >= 10
+            and abs(funding_z) > s.zscore_threshold
+            and abs(funding) >= s.funding_min_abs
+            and (funding > 0) == (direction == "short")
         )
 
-        funding = data["funding"]
-        fund_sign = 1 if funding > 0 else -1
-        funding_aligned = (fund_sign > 0) == crowd_long and abs(zscore_last(data["funding_hist"])) > self.s.zscore_threshold
-
-        oi_pct = oi_change(data["oi"])
-        price_pct = (data["klines"][-1][1] - data["klines"][-2][1]) / data["klines"][-2][1]
-        oi_divergence = (oi_pct > 0 and price_pct < 0) if crowd_long else (oi_pct > 0 and price_pct > 0)
+        lookback = max(1, int(s.oi_lookback_hours * 3600 / period_s))
+        oi_vals = [v for _, v in data["oi"]]
+        oi_pct = pct_change(oi_vals, lookback)
+        price_pct = pct_change(closes, lookback)
+        against = price_pct <= -s.price_min_change if direction == "short" else price_pct >= s.price_min_change
+        oi_pillar = bool(oi_pct >= s.oi_min_change and against)
 
         pillars = {
             "price_setup": True,
-            "ratio_extreme": ratio_extreme,
-            "funding_alignment": funding_aligned,
-            "oi_divergence": oi_divergence,
+            "ratio_extreme": ratio_pillar,
+            "funding_alignment": funding_pillar,
+            "oi_divergence": oi_pillar,
         }
         score = sum(1 for v in pillars.values() if v)
 
-        has_whale = data.get("top_account") is not None
-        threshold = self.s.score_threshold_full if has_whale else self.s.score_threshold_ratio_only
+        has_whale = bool(data.get("top_position"))
+        threshold = s.score_threshold_full if has_whale else s.score_threshold_ratio_only
         if score < threshold:
             return None
-
-        if self.s.news_blackout and self.news.blackout(now):
+        if s.news_blackout and self.news.blackout(now):
             return None
 
-        regime = "ratio_only" if not has_whale else "full"
+        regime = "full" if has_whale else "ratio_only"
         detail = {
-            "global_ratio": div_vals[-1] if div_vals else None,
+            "global_ratio": glob_vals[-1],
+            "top_position_ratio": data["top_position"][-1][1] if has_whale else None,
+            "divergence": div_vals[-1],
             "z_divergence": z_div,
+            "z_global": z_glob,
             "funding": funding,
+            "funding_z": funding_z,
             "oi_change": oi_pct,
             "price_change": price_pct,
-            "rsi": setup["rsi"],
+            "rsi": rsi_value,
         }
         return Decision(symbol, direction, regime, score, pillars, detail)
 
 
-def cooldown_ok(storage, symbol, direction, cooldown_hours):
+def cooldown_ok(storage, symbol, direction, cooldown_hours, now=None):
     last = storage.last_signal(symbol)
     if not last:
         return True
     last_dir, last_ts = last
-    age_h = (time.time() - last_ts) / 3600
+    age_h = ((now or time.time()) - last_ts) / 3600
     if age_h < cooldown_hours:
         return last_dir != direction
     return True

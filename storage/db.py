@@ -83,8 +83,8 @@ class Storage:
             ).fetchall()
         return list(reversed(rows))
 
-    def save_signal(self, symbol, direction, regime, ts, score, payload):
-        dedup = f"{symbol}:{direction}:{regime}"
+    def save_signal(self, symbol, direction, regime, ts, score, payload, bucket_seconds=21600):
+        dedup = f"{symbol}:{direction}:{regime}:{int(ts) // int(bucket_seconds)}"
         with self.conn() as c:
             cur = c.execute(
                 """INSERT OR IGNORE INTO signals

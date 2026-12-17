@@ -1,5 +1,8 @@
 import numpy as np
 
+PERIOD_SECONDS = {"5m": 300, "15m": 900, "30m": 1800, "1h": 3600,
+                  "2h": 7200, "4h": 14400, "6h": 21600, "12h": 43200, "1d": 86400}
+
 
 def pct_long(ratio):
     if ratio is None:
@@ -17,6 +20,18 @@ def zscore_last(series):
     return float((arr[-1] - arr.mean()) / sd)
 
 
+def rolling_z_last(values, window, n):
+    """z-score последних n точек; каждая считается по окну из window точек, заканчивающемуся на ней."""
+    out = []
+    total = len(values)
+    for i in range(total - n, total):
+        if i < 1:
+            out.append(0.0)
+            continue
+        out.append(zscore_last(values[max(0, i + 1 - window): i + 1]))
+    return out
+
+
 def aligned_divergence(top_pos, glob):
     g = dict(glob)
     out = []
@@ -27,17 +42,24 @@ def aligned_divergence(top_pos, glob):
 
 
 def persistent_extreme(zseries, threshold, periods):
-    if len(zseries) < periods:
+    if len(zseries) < periods or periods < 1:
         return False
     last = zseries[-periods:]
     return all(abs(z) > threshold and (z > 0) == (last[0] > 0) for z in last)
 
 
-def oi_change(oi_series):
-    arr = np.asarray([x for _, x in oi_series], dtype=float)
-    if len(arr) < 2 or arr[-2] == 0:
+def pct_change(series, lookback):
+    if len(series) <= lookback:
         return 0.0
-    return float((arr[-1] - arr[-2]) / arr[-2])
+    old = series[-1 - lookback]
+    if old == 0:
+        return 0.0
+    return float(series[-1] / old - 1)
+
+
+def oi_change(oi_series):
+    vals = [x for _, x in oi_series]
+    return pct_change(vals, 1)
 
 
 def rsi(closes, period=14):

@@ -9,9 +9,9 @@ from aiogram.types import (BotCommand, InlineKeyboardButton, InlineKeyboardMarku
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from config.settings import get_settings
-from features.engine import zscore_last
 from health.monitor import Watchdog
 from ingestion.binance import BinanceClient
+from ingestion.cache import SeriesCache
 from journal.tracker import directional_return, horizons_to_seconds
 from notify.telegram import build_router, format_alert, tv_link
 from signals.engine import SignalEngine, cooldown_ok
@@ -26,6 +26,7 @@ async def run_cycle(ctx):
     storage: Storage = ctx["storage"]
     client: BinanceClient = ctx["client"]
     engine: SignalEngine = ctx["engine"]
+    cache: SeriesCache = ctx["cache"]
     bot: Bot = ctx["bot"]
     watchdog: Watchdog = ctx["watchdog"]
 
@@ -33,35 +34,30 @@ async def run_cycle(ctx):
     now = int(time.time())
     for symbol in list(ctx["watch_state"]["symbols"]):
         try:
-            limit = 200
-            glob = client.global_ratio(symbol, s.period, limit)
-            top_acc = client.top_account_ratio(symbol, s.period, limit)
-            top_pos = client.top_position_ratio(symbol, s.period, limit)
-            oi = client.open_interest(symbol, s.period, limit)
-            funding = client.funding(symbol)
-            klines = client.klines(symbol, s.period, limit)
-
-            if not glob or not top_pos:
+            series = cache.refresh(client, symbol, s.period, s.zscore_window_days)
+            glob, top_pos, oi = series["global"], series["top_position"], series["oi"]
+            if not glob or not top_pos or not oi:
+                log.info("skip %s: нет global/top/OI данных", symbol)
                 continue
 
-            data = {
-                "global": glob, "top_account": top_acc or None,
-                "top_position": top_pos, "oi": oi,
-                "funding": funding, "klines": klines,
-                "funding_hist": [funding],
-            }
+            funding = client.funding(symbol)
+            funding_hist = client.funding_history(symbol, s.zscore_window_days) or [funding]
+            klines = client.klines(symbol, s.period, 100)
+
             storage.save_metric(symbol, glob[-1][0], s.period,
                                 global_ratio=glob[-1][1],
-                                top_account_ratio=top_acc[-1][1] if top_acc else None,
                                 top_position_ratio=top_pos[-1][1],
                                 funding=funding, open_interest=oi[-1][1],
                                 price=klines[-1][1])
 
-            decision = engine.evaluate(symbol, data, None)
-            if decision and cooldown_ok(storage, symbol, decision.direction, s.cooldown_hours):
+            data = {"global": glob, "top_position": top_pos, "oi": oi,
+                    "funding_hist": funding_hist, "klines": klines}
+            decision = engine.evaluate(symbol, data, now)
+            if decision and cooldown_ok(storage, symbol, decision.direction, s.cooldown_hours, now):
                 sid = storage.save_signal(symbol, decision.direction, decision.regime,
                                           now, decision.score,
-                                          {"detail": decision.detail, "pillars": decision.pillars})
+                                          {"detail": decision.detail, "pillars": decision.pillars},
+                                          bucket_seconds=s.cooldown_hours * 3600)
                 if sid:
                     entry = klines[-1][1]
                     for h in s.horizons:
@@ -118,7 +114,7 @@ async def main():
 
     ctx = {"settings": s, "storage": storage, "client": client,
            "engine": engine, "bot": bot, "watchdog": watchdog,
-           "watch_state": watch_state}
+           "watch_state": watch_state, "cache": SeriesCache()}
 
     scheduler = AsyncIOScheduler()
     scheduler.add_job(run_cycle, "interval", minutes=s.cycle_minutes, args=[ctx])
