@@ -1,3 +1,4 @@
+import threading
 import time
 
 import httpx
@@ -8,14 +9,47 @@ PERIOD_MS = {"5m": 300_000, "15m": 900_000, "30m": 1_800_000, "1h": 3_600_000,
              "12h": 43_200_000, "1d": 86_400_000}
 
 
+class RateLimiter:
+    """Потокобезопасный ограничитель: не чаще одного запроса за min_interval секунд."""
+
+    def __init__(self, min_interval: float):
+        self.min_interval = max(0.0, min_interval)
+        self._lock = threading.Lock()
+        self._next = 0.0
+
+    def wait(self):
+        with self._lock:
+            now = time.monotonic()
+            slot = max(now, self._next)
+            self._next = slot + self.min_interval
+        delay = slot - now
+        if delay > 0:
+            time.sleep(delay)
+
+
 class BinanceClient:
-    def __init__(self, base_url: str):
+    def __init__(self, base_url: str, data_interval: float = 0.5,
+                 funding_interval: float = 1.0, general_interval: float = 0.1):
         self.client = httpx.Client(base_url=base_url, timeout=20.0)
+        # /futures/data/*: лимит Binance 1000 запросов за 5 минут на IP, берём запас
+        self.data_limiter = RateLimiter(data_interval)
+        # /fapi/v1/fundingRate: 500 запросов за 5 минут на IP (при limit <= 200)
+        self.funding_limiter = RateLimiter(funding_interval)
+        self.general_limiter = RateLimiter(general_interval)
+
+    def _limiter_for(self, path):
+        if path.startswith("/futures/data"):
+            return self.data_limiter
+        if path.startswith("/fapi/v1/fundingRate"):
+            return self.funding_limiter
+        return self.general_limiter
 
     def _get(self, path, params, retries=5):
         delay = 1.0
         last = None
+        limiter = self._limiter_for(path)
         for _ in range(retries):
+            limiter.wait()
             try:
                 r = self.client.get(path, params=params)
             except httpx.HTTPError as e:

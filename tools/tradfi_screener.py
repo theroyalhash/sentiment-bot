@@ -32,6 +32,7 @@ DEFAULT_TYPES = "EQUITY,HK_EQUITY,KR_EQUITY,TW_EQUITY,CN_EQUITY,INDEX,FX"
 DEFAULT_CRYPTO_TYPES = "COIN"
 DEFAULT_EXCLUDE = "USDCUSDT"
 PAUSE = 0.15
+DATA_PAUSE = 0.8  # пауза между запросами /futures/data: общий лимит Binance 1000 за 5 мин на IP, часть занимает бот
 
 
 def get(path, **params):
@@ -95,7 +96,7 @@ def history_counts(symbol, period):
             out[key] = len(data) if isinstance(data, list) else 0
         except Exception:
             out[key] = 0
-        time.sleep(PAUSE)
+        time.sleep(DATA_PAUSE)
     return out
 
 
@@ -240,7 +241,7 @@ def main(argv=None):
     ap.add_argument("--universe", choices=["tradfi", "crypto", "all"], default="all", help="какие контракты сканировать")
     ap.add_argument("--crypto-types", default=DEFAULT_CRYPTO_TYPES, help="типы базового актива для крипты (underlyingType)")
     ap.add_argument("--exclude", default=DEFAULT_EXCLUDE, help="тикеры, которые не добавлять")
-    ap.add_argument("--max-symbols", type=int, default=120, help="максимум тикеров в итоговом списке (самые ликвидные)")
+    ap.add_argument("--max-symbols", type=int, default=500, help="максимум тикеров в итоговом списке (TradFi в приоритете, затем самые ликвидные)")
     ap.add_argument("--avg-days", type=int, default=0, help="дополнительно требовать средний дневной оборот за N дней (0 = выключено)")
     ap.add_argument("--types", default=DEFAULT_TYPES, help="типы базового актива через запятую")
     ap.add_argument("--list-types", action="store_true", help="показать найденные типы и подтипы и выйти")

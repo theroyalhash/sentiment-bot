@@ -2,6 +2,7 @@ import asyncio
 import logging
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -21,28 +22,57 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("bot")
 
 
+def fetch_symbol_data(client, cache, symbol, period, days):
+    """Сетевая часть цикла по одному тикеру. Выполняется в потоке, БД здесь не трогаем."""
+    series = cache.refresh(client, symbol, period, days)
+    glob, top_pos, oi = series["global"], series["top_position"], series["oi"]
+    if not glob or not top_pos or not oi:
+        return None
+    funding = client.funding(symbol)
+    funding_hist = client.funding_history(symbol, days) or [funding]
+    klines = client.klines(symbol, period, 100)
+    return {"glob": glob, "top_pos": top_pos, "oi": oi, "funding": funding,
+            "funding_hist": funding_hist, "klines": klines}
+
+
+async def _fetch(ctx, symbol):
+    s = ctx["settings"]
+    loop = asyncio.get_running_loop()
+    try:
+        data = await loop.run_in_executor(ctx.get("executor"), fetch_symbol_data, ctx["client"],
+                                          ctx["cache"], symbol, s.period, s.zscore_window_days)
+        return symbol, data, None
+    except Exception as e:
+        return symbol, None, e
+
+
 async def run_cycle(ctx):
     s = ctx["settings"]
     storage: Storage = ctx["storage"]
     client: BinanceClient = ctx["client"]
     engine: SignalEngine = ctx["engine"]
-    cache: SeriesCache = ctx["cache"]
     bot: Bot = ctx["bot"]
     watchdog: Watchdog = ctx["watchdog"]
 
-    ok = True
+    started = time.monotonic()
     now = int(time.time())
-    for symbol in list(ctx["watch_state"]["symbols"]):
-        try:
-            series = cache.refresh(client, symbol, s.period, s.zscore_window_days)
-            glob, top_pos, oi = series["global"], series["top_position"], series["oi"]
-            if not glob or not top_pos or not oi:
-                log.info("skip %s: нет global/top/OI данных", symbol)
-                continue
+    symbols = list(ctx["watch_state"]["symbols"])
+    errors = skipped = alerts = 0
 
-            funding = client.funding(symbol)
-            funding_hist = client.funding_history(symbol, s.zscore_window_days) or [funding]
-            klines = client.klines(symbol, s.period, 100)
+    tasks = [asyncio.ensure_future(_fetch(ctx, sym)) for sym in symbols]
+    for fut in asyncio.as_completed(tasks):
+        symbol, d, err = await fut
+        if err is not None:
+            errors += 1
+            log.error("cycle error %s: %r", symbol, err)
+            continue
+        if d is None:
+            skipped += 1
+            log.info("skip %s: нет global/top/OI данных", symbol)
+            continue
+        try:
+            glob, top_pos, oi = d["glob"], d["top_pos"], d["oi"]
+            funding, funding_hist, klines = d["funding"], d["funding_hist"], d["klines"]
 
             storage.save_metric(symbol, glob[-1][0], s.period,
                                 global_ratio=glob[-1][1],
@@ -69,10 +99,13 @@ async def run_cycle(ctx):
                     await bot.send_message(s.telegram_chat_id,
                                            format_alert(symbol, s.period, decision),
                                            reply_markup=kb)
+                    alerts += 1
         except Exception as e:
-            ok = False
+            errors += 1
             log.exception("cycle error %s: %s", symbol, e)
 
+    # при сотнях тикеров единичные сбои (новый листинг, таймаут) не считаем сбоем цикла
+    ok = errors <= max(2, len(symbols) // 10)
     if ok:
         watchdog.beat()
     elif watchdog.miss():
@@ -84,17 +117,23 @@ async def run_cycle(ctx):
     for row in storage.due_journal(now):
         rid, symbol, direction, horizon, entry = row
         try:
-            exit_price = client.klines(symbol, s.period, 2)[-1][1]
+            kl = await asyncio.get_running_loop().run_in_executor(
+                ctx.get("executor"), client.klines, symbol, s.period, 2)
+            exit_price = kl[-1][1]
             storage.resolve_journal(rid, exit_price,
                                     directional_return(direction, entry, exit_price))
         except Exception:
             log.warning("journal resolve failed %s", symbol)
 
+    log.info("cycle done: %d тикеров, %d пропущено, %d ошибок, %d алертов, %.0f сек",
+             len(symbols), skipped, errors, alerts, time.monotonic() - started)
+
 
 async def main():
     s = get_settings()
     storage = Storage(s.db_path)
-    client = BinanceClient(s.binance_base_url)
+    client = BinanceClient(s.binance_base_url, data_interval=s.data_request_interval,
+                           funding_interval=s.funding_request_interval)
     engine = SignalEngine(s)
     watchdog = Watchdog(s.watchdog_missed_cycles)
     bot = Bot(s.telegram_bot_token, default=DefaultBotProperties(parse_mode="HTML"))
@@ -114,10 +153,12 @@ async def main():
 
     ctx = {"settings": s, "storage": storage, "client": client,
            "engine": engine, "bot": bot, "watchdog": watchdog,
-           "watch_state": watch_state, "cache": SeriesCache()}
+           "watch_state": watch_state, "cache": SeriesCache(),
+           "executor": ThreadPoolExecutor(max_workers=s.fetch_workers, thread_name_prefix="fetch")}
 
     scheduler = AsyncIOScheduler()
-    scheduler.add_job(run_cycle, "interval", minutes=s.cycle_minutes, args=[ctx])
+    scheduler.add_job(run_cycle, "interval", minutes=s.cycle_minutes, args=[ctx],
+                      max_instances=1, coalesce=True)
     scheduler.start()
 
     await dp.start_polling(bot)

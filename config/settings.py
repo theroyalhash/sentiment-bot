@@ -39,6 +39,11 @@ class Settings(BaseSettings):
     cycle_minutes: int = 15
     watchdog_missed_cycles: int = 3
 
+    # параллельная загрузка данных и защита от лимитов Binance
+    fetch_workers: int = 8
+    data_request_interval: float = 0.5
+    funding_request_interval: float = 1.0
+
     @property
     def symbols(self) -> List[str]:
         return [s.strip().upper() for s in self.watchlist.split(",") if s.strip()]
