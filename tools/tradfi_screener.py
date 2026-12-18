@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Сборщик TradFi-тикеров Binance для WATCHLIST.
+"""Сборщик тикеров Binance USDT-M для WATCHLIST (TradFi + крипта).
 
-Берёт все TRADIFI_PERPETUAL контракты Binance USDT-M, оставляет нужные типы базового
-актива (акции, индексы/ETF, FX), фильтрует по суточному обороту и проверяет, что по тикеру
+Берёт TRADIFI_PERPETUAL (акции, индексы/ETF, FX) и PERPETUAL (криптовалюты) контракты Binance
+USDT-M, фильтрует по суточному обороту и проверяет, что по тикеру
 есть данные, которые нужны боту (global ratio, top position ratio, OI history).
 Только публичные запросы, ключи API не нужны. Только стандартная библиотека Python.
 
 Примеры:
   python3 tradfi_screener.py
-  python3 tradfi_screener.py --min-volume 10000000 --slippage 25000 --max-slip-bps 5
+  python3 tradfi_screener.py --min-volume 25000000 --slippage 25000 --max-slip-bps 5
   python3 tradfi_screener.py --list-types
   python3 tradfi_screener.py --write-env /opt/sentiment-bot/.env --keep NVDAUSDT,SPYUSDT
 
@@ -29,6 +29,8 @@ import urllib.request
 
 BASE = "https://fapi.binance.com"
 DEFAULT_TYPES = "EQUITY,HK_EQUITY,KR_EQUITY,TW_EQUITY,CN_EQUITY,INDEX,FX"
+DEFAULT_CRYPTO_TYPES = "COIN"
+DEFAULT_EXCLUDE = "USDCUSDT"
 PAUSE = 0.15
 
 
@@ -54,12 +56,18 @@ def load_universe():
     syms = info.get("symbols", [])
     out = []
     for s in syms:
-        if s.get("contractType") != "TRADIFI_PERPETUAL":
+        ctype = s.get("contractType")
+        if ctype == "TRADIFI_PERPETUAL":
+            klass = "tradfi"
+        elif ctype == "PERPETUAL":
+            klass = "crypto"
+        else:
             continue
         if s.get("status") != "TRADING" or s.get("quoteAsset") != "USDT":
             continue
         out.append({
             "symbol": s["symbol"],
+            "klass": klass,
             "type": s.get("underlyingType", ""),
             "sub": "/".join(s.get("underlyingSubType") or []),
         })
@@ -192,15 +200,17 @@ def save_state(path, symbols):
         json.dump({"ts": int(time.time()), "symbols": symbols}, f)
 
 
-def build_report(a, rows, ok_syms, prev, bot_watch):
+def build_report(a, rows, ok_syms, prev, bot_watch, ok_rows=(), cut=0):
     reasons = {r["symbol"]: r["reason"] for r in rows if r["reason"]}
     okset, botset = set(ok_syms), set(bot_watch)
-    L = [f"TradFi-отчёт {time.strftime('%Y-%m-%d')}",
+    L = [f"Отчёт по тикерам Binance {time.strftime('%Y-%m-%d')}",
          f"Критерии: оборот 24ч не меньше {a.min_volume / 1e6:.0f} млн USDT"
          + (f", средний за {a.avg_days} дн." if a.avg_days > 1 else "")
          + (f", проскальзывание на {a.slippage:.0f} USDT не больше {a.max_slip_bps:g} б.п." if a.slippage and a.max_slip_bps else "")
          + ".",
-         f"Подходят: {len(ok_syms)} тикеров.", ""]
+         f"Подходят: {len(ok_syms)} тикеров (TradFi {sum(1 for r in ok_rows if r['klass'] == 'tradfi')}, "
+         f"крипта {sum(1 for r in ok_rows if r['klass'] == 'crypto')})."
+         + (f" Ещё {cut} отсечены лимитом --max-symbols (приоритет у TradFi, затем по обороту)." if cut else ""), ""]
     if prev is None:
         L.append("Первый отчёт: сравнения с прошлым запуском нет.")
     else:
@@ -214,7 +224,7 @@ def build_report(a, rows, ok_syms, prev, bot_watch):
     to_check = sorted(botset - okset)
     L.append(f"Подходят, но нет в WATCHLIST бота ({len(to_add)}): " + (", ".join(to_add) if to_add else "нет"))
     L.append(f"В WATCHLIST бота, но не проходят критерии ({len(to_check)}): "
-             + (", ".join(f"{s} ({reasons.get(s, 'не TradFi или нет в списке')})" for s in to_check) if to_check else "нет"))
+             + (", ".join(f"{s} ({reasons.get(s, 'не прошёл отбор или вне выбранного списка')})" for s in to_check) if to_check else "нет"))
     L += ["", "Готовая строка для .env:", "WATCHLIST=" + ",".join(ok_syms),
           "", "Список бота автоматически не менялся."]
     return "\n".join(L)
@@ -226,7 +236,11 @@ def fmt(v, d=1):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Сборщик TradFi-тикеров Binance для WATCHLIST")
-    ap.add_argument("--min-volume", type=float, default=10_000_000, help="минимум оборота за 24ч, USDT")
+    ap.add_argument("--min-volume", type=float, default=25_000_000, help="минимум оборота за 24ч, USDT")
+    ap.add_argument("--universe", choices=["tradfi", "crypto", "all"], default="all", help="какие контракты сканировать")
+    ap.add_argument("--crypto-types", default=DEFAULT_CRYPTO_TYPES, help="типы базового актива для крипты (underlyingType)")
+    ap.add_argument("--exclude", default=DEFAULT_EXCLUDE, help="тикеры, которые не добавлять")
+    ap.add_argument("--max-symbols", type=int, default=120, help="максимум тикеров в итоговом списке (самые ликвидные)")
     ap.add_argument("--avg-days", type=int, default=0, help="дополнительно требовать средний дневной оборот за N дней (0 = выключено)")
     ap.add_argument("--types", default=DEFAULT_TYPES, help="типы базового актива через запятую")
     ap.add_argument("--list-types", action="store_true", help="показать найденные типы и подтипы и выйти")
@@ -252,16 +266,22 @@ def main(argv=None):
     if a.list_types:
         seen = {}
         for u in universe:
-            seen.setdefault((u["type"], u["sub"]), []).append(u["symbol"])
-        for (t, sub), syms in sorted(seen.items()):
-            print(f"{t:12} {sub:20} {len(syms):3}  {', '.join(syms[:6])}{' ...' if len(syms) > 6 else ''}")
+            seen.setdefault((u["klass"], u["type"], u["sub"]), []).append(u["symbol"])
+        for (k, t, sub), syms in sorted(seen.items()):
+            print(f"{k:7}{t:12} {sub:20} {len(syms):3}  {', '.join(syms[:6])}{' ...' if len(syms) > 6 else ''}")
         return 0
 
     types = {t.strip().upper() for t in a.types.split(",") if t.strip()}
+    ctypes = {t.strip().upper() for t in a.crypto_types.split(",") if t.strip()}
+    excluded = {t.strip().upper() for t in a.exclude.split(",") if t.strip()}
     vols = volumes_24h()
     rows = []
     for u in universe:
-        if u["type"] not in types:
+        if a.universe != "all" and u["klass"] != a.universe:
+            continue
+        if u["symbol"] in excluded:
+            continue
+        if u["type"] not in (types if u["klass"] == "tradfi" else ctypes):
             continue
         r = dict(u)
         r["vol24"] = vols.get(u["symbol"], 0.0)
@@ -307,21 +327,23 @@ def main(argv=None):
                 r["reason"] = f"проскальзывание {worst:.1f} б.п. выше порога"
                 continue
 
-    ok = [r for r in rows if not r["reason"]]
-    print(f"{'тикер':14}{'тип':11}{'оборот 24ч, млн':>16}{'glob/top/oi':>14}{'спред':>7}{'buy':>7}{'sell':>7}  статус")
+    ok_all = [r for r in rows if not r["reason"]]
+    ok = sorted(ok_all, key=lambda r: (r["klass"] != "tradfi", -r["vol24"]))[:a.max_symbols]
+    cut = len(ok_all) - len(ok)
+    print(f"{'тикер':14}{'класс':8}{'тип':11}{'оборот 24ч, млн':>16}{'glob/top/oi':>14}{'спред':>7}{'buy':>7}{'sell':>7}  статус")
     for r in rows:
         cnt = "/".join(str(r.get(k, "-")) for k in ("glob", "top", "oi"))
-        print(f"{r['symbol']:14}{r['type']:11}{r['vol24'] / 1e6:16.1f}{cnt:>14}"
+        print(f"{r['symbol']:14}{r['klass']:8}{r['type']:11}{r['vol24'] / 1e6:16.1f}{cnt:>14}"
               f"{fmt(r.get('spread_bps')):>7}{fmt(r.get('buy_bps')):>7}{fmt(r.get('sell_bps')):>7}  "
               f"{'OK' if not r['reason'] else r['reason']}")
 
     os.makedirs(os.path.dirname(a.csv) or ".", exist_ok=True)
     with open(a.csv, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["symbol", "type", "subtype", "vol24_usdt", "glob_pts", "top_pts", "oi_pts",
+        w.writerow(["symbol", "class", "type", "subtype", "vol24_usdt", "glob_pts", "top_pts", "oi_pts",
                     "spread_bps", "buy_bps", "sell_bps", "status"])
         for r in rows:
-            w.writerow([r["symbol"], r["type"], r["sub"], round(r["vol24"]), r.get("glob", ""),
+            w.writerow([r["symbol"], r["klass"], r["type"], r["sub"], round(r["vol24"]), r.get("glob", ""),
                         r.get("top", ""), r.get("oi", ""), fmt(r.get("spread_bps"), 2),
                         fmt(r.get("buy_bps"), 2), fmt(r.get("sell_bps"), 2), r["reason"] or "OK"])
 
@@ -329,7 +351,10 @@ def main(argv=None):
     for s in [x.strip().upper() for x in a.keep.split(",") if x.strip()] + [r["symbol"] for r in ok]:
         if s not in final:
             final.append(s)
-    print(f"\nПодходит тикеров: {len(ok)} из {len(rows)} (CSV: {a.csv})")
+    n_tf = sum(1 for r in ok if r["klass"] == "tradfi")
+    print(f"\nПодходит тикеров: {len(ok_all)} из {len(rows)} (TradFi {n_tf}, крипта {len(ok) - n_tf} в итоговом списке; CSV: {a.csv})")
+    if cut:
+        print(f"Список ограничен --max-symbols={a.max_symbols}: {cut} не включены (приоритет у TradFi, затем по обороту).")
     print("\nWATCHLIST=" + ",".join(final))
     if a.telegram:
         env = read_env(a.env_file) if a.env_file else {}
@@ -340,7 +365,7 @@ def main(argv=None):
         bot_watch = [s.strip().upper() for s in env.get("WATCHLIST", DEFAULT_BOT_WATCHLIST).split(",") if s.strip()]
         ok_syms = [r["symbol"] for r in ok]
         prev = load_state(a.state) if a.state else None
-        send_telegram(token, chat, build_report(a, rows, ok_syms, prev, bot_watch))
+        send_telegram(token, chat, build_report(a, rows, ok_syms, prev, bot_watch, ok, cut))
         if a.state:
             save_state(a.state, ok_syms)
         print("Отчёт отправлен в Telegram.")
