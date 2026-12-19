@@ -1,6 +1,7 @@
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Optional
 
 from features.engine import (PERIOD_SECONDS, aligned_divergence, pct_change,
                              persistent_extreme, rolling_z_last, rsi, zscore_last)
@@ -14,6 +15,22 @@ class Decision:
     score: int
     pillars: dict
     detail: dict
+
+
+@dataclass
+class Analysis:
+    """Результат разбора тикера: какие столпы сработали, независимо от порога сигнала.
+    status: no_klines (мало свечей) | neutral (RSI в норме) | no_history (мало истории ratio)
+            | setup (ценовой сетап есть, столпы посчитаны)."""
+    symbol: str
+    status: str
+    direction: Optional[str] = None
+    rsi: float = 50.0
+    pillars: dict = field(default_factory=dict)
+    score: int = 0
+    has_whale: bool = True
+    threshold: int = 3
+    detail: dict = field(default_factory=dict)
 
 
 class NewsCalendar:
@@ -38,30 +55,32 @@ class NewsCalendar:
 
 class SignalEngine:
     """Направление задаёт ценовой сетап: перекупленность -> SHORT, перепроданность -> LONG.
-    Остальные столпы подтверждают, что толпа и деньги стоят по другую сторону."""
+    Остальные столпы подтверждают, что толпа и деньги стоят по другую сторону.
+
+    analyze() считает столпы, decide() применяет порог score и news-blackout,
+    evaluate() = analyze() + decide() (прежний интерфейс)."""
 
     def __init__(self, settings):
         self.s = settings
         self.news = NewsCalendar(settings.news_calendar_path)
 
-    def evaluate(self, symbol, data, now=None):
+    def analyze(self, symbol, data, now=None):
         s = self.s
-        now = now or int(time.time())
 
         closes = [c for _, c in data["klines"][:-1]]  # последняя свеча не закрыта
         if len(closes) < 20:
-            return None
+            return Analysis(symbol, "no_klines")
         rsi_value = rsi(closes)
         if rsi_value >= s.rsi_overbought:
             direction = "short"
         elif rsi_value <= s.rsi_oversold:
             direction = "long"
         else:
-            return None
+            return Analysis(symbol, "neutral", rsi=rsi_value)
 
         div = aligned_divergence(data["top_position"], data["global"])
         if len(div) < s.min_history_points:
-            return None
+            return Analysis(symbol, "no_history", direction=direction, rsi=rsi_value)
         div_vals = [d for _, d in div]
         glob_vals = [v for _, v in data["global"]]
 
@@ -76,7 +95,7 @@ class SignalEngine:
         crowd_matches = (direction == "short") == crowd_long
 
         # Киты против толпы: для SHORT дивергенция top/global должна быть экстремально ОТРИЦАТЕЛЬНОЙ
-        # (киты менее бычьи, чем толпа), для LONG — экстремально ПОЛОЖИТЕЛЬНОЙ.
+        # (киты менее бычьи, чем толпа), для LONG - экстремально ПОЛОЖИТЕЛЬНОЙ.
         div_side_ok = (z_div < 0) if direction == "short" else (z_div > 0)
         ratio_pillar = bool(
             persistent_extreme(zs, s.zscore_threshold, persist) and div_side_ok and crowd_matches
@@ -109,12 +128,6 @@ class SignalEngine:
 
         has_whale = bool(data.get("top_position"))
         threshold = s.score_threshold_full if has_whale else s.score_threshold_ratio_only
-        if score < threshold:
-            return None
-        if s.news_blackout and self.news.blackout(now):
-            return None
-
-        regime = "full" if has_whale else "ratio_only"
         detail = {
             "global_ratio": glob_vals[-1],
             "top_position_ratio": data["top_position"][-1][1] if has_whale else None,
@@ -127,7 +140,24 @@ class SignalEngine:
             "price_change": price_pct,
             "rsi": rsi_value,
         }
-        return Decision(symbol, direction, regime, score, pillars, detail)
+        return Analysis(symbol, "setup", direction=direction, rsi=rsi_value, pillars=pillars,
+                        score=score, has_whale=has_whale, threshold=threshold, detail=detail)
+
+    def decide(self, analysis, now=None):
+        s = self.s
+        now = now or int(time.time())
+        if analysis is None or analysis.status != "setup":
+            return None
+        if analysis.score < analysis.threshold:
+            return None
+        if s.news_blackout and self.news.blackout(now):
+            return None
+        regime = "full" if analysis.has_whale else "ratio_only"
+        return Decision(analysis.symbol, analysis.direction, regime, analysis.score,
+                        analysis.pillars, analysis.detail)
+
+    def evaluate(self, symbol, data, now=None):
+        return self.decide(self.analyze(symbol, data, now), now)
 
 
 def cooldown_ok(storage, symbol, direction, cooldown_hours, now=None):

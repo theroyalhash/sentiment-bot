@@ -43,6 +43,7 @@ class Settings(BaseSettings):
     fetch_workers: int = 8
     data_request_interval: float = 0.5
     funding_request_interval: float = 1.0
+    funnel_log_path: str = "logs/funnel.log"
 
     @property
     def symbols(self) -> List[str]:

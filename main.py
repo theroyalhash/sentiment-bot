@@ -1,8 +1,11 @@
 import asyncio
 import logging
+import os
 import sys
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from logging.handlers import RotatingFileHandler
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -20,6 +23,57 @@ from storage.db import Storage
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("bot")
+funnel_log = logging.getLogger("funnel")
+
+PILLAR_SHORT = {"ratio_extreme": "ratio", "funding_alignment": "funding", "oi_divergence": "OI"}
+
+
+def setup_funnel_file(path):
+    """Воронка дополнительно пишется в файл, который может читать и botsvc (не только root через journalctl)."""
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        handler = RotatingFileHandler(path, maxBytes=2_000_000, backupCount=3, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+        funnel_log.addHandler(handler)
+    except OSError as e:
+        log.warning("funnel log file unavailable: %s", e)
+
+
+def funnel_add(f, analysis):
+    """Учитывает один тикер в воронке цикла."""
+    if analysis.status == "no_klines":
+        f["no_klines"] += 1
+        return
+    f["analyzed"] += 1
+    if analysis.status == "neutral":
+        return
+    f["rsi"] += 1
+    f["rsi_" + analysis.direction] += 1
+    if analysis.status == "no_history":
+        f["no_history"] += 1
+        return
+    for key, label in (("ratio_extreme", "ratio"), ("funding_alignment", "funding"), ("oi_divergence", "oi")):
+        if analysis.pillars.get(key):
+            f[label] += 1
+    f["score_%d" % analysis.score] += 1
+
+
+def near_miss_text(analysis):
+    names = [PILLAR_SHORT[k] for k, v in analysis.pillars.items() if v and k in PILLAR_SHORT]
+    return "%s %s rsi=%.0f score=%d [%s]" % (analysis.symbol, analysis.direction, analysis.rsi,
+                                              analysis.score, "+".join(names) or "-")
+
+
+def funnel_summary(f, total, near):
+    line = ("funnel | тикеров %d | с данными %d | RSI-экстремум %d (short %d / long %d) | "
+            "мало истории %d | ratio %d | funding %d | OI %d | score=2: %d | score=3: %d | score=4: %d | "
+            "кандидатов %d | blackout %d | алертов %d | пропущено %d | ошибок %d") % (
+        total, f["analyzed"], f["rsi"], f["rsi_short"], f["rsi_long"], f["no_history"],
+        f["ratio"], f["funding"], f["oi"], f["score_2"], f["score_3"], f["score_4"],
+        f["candidates"], f["blackout"], f["alerts"], f["skipped"], f["errors"])
+    if near:
+        line += "\nfunnel near-miss (score>=2): " + "; ".join(near[:15]) + (" ..." if len(near) > 15 else "")
+    return line
 
 
 def fetch_symbol_data(client, cache, symbol, period, days):
@@ -57,17 +111,18 @@ async def run_cycle(ctx):
     started = time.monotonic()
     now = int(time.time())
     symbols = list(ctx["watch_state"]["symbols"])
-    errors = skipped = alerts = 0
+    f = Counter()
+    near = []
 
     tasks = [asyncio.ensure_future(_fetch(ctx, sym)) for sym in symbols]
     for fut in asyncio.as_completed(tasks):
         symbol, d, err = await fut
         if err is not None:
-            errors += 1
+            f["errors"] += 1
             log.error("cycle error %s: %r", symbol, err)
             continue
         if d is None:
-            skipped += 1
+            f["skipped"] += 1
             log.info("skip %s: нет global/top/OI данных", symbol)
             continue
         try:
@@ -82,7 +137,16 @@ async def run_cycle(ctx):
 
             data = {"global": glob, "top_position": top_pos, "oi": oi,
                     "funding_hist": funding_hist, "klines": klines}
-            decision = engine.evaluate(symbol, data, now)
+            analysis = engine.analyze(symbol, data, now)
+            funnel_add(f, analysis)
+            if analysis.status == "setup" and analysis.score >= 2:
+                near.append(near_miss_text(analysis))
+            decision = engine.decide(analysis, now)
+            if analysis.status == "setup" and analysis.score >= analysis.threshold:
+                if decision:
+                    f["candidates"] += 1
+                else:
+                    f["blackout"] += 1
             if decision and cooldown_ok(storage, symbol, decision.direction, s.cooldown_hours, now):
                 sid = storage.save_signal(symbol, decision.direction, decision.regime,
                                           now, decision.score,
@@ -99,13 +163,13 @@ async def run_cycle(ctx):
                     await bot.send_message(s.telegram_chat_id,
                                            format_alert(symbol, s.period, decision),
                                            reply_markup=kb)
-                    alerts += 1
+                    f["alerts"] += 1
         except Exception as e:
-            errors += 1
+            f["errors"] += 1
             log.exception("cycle error %s: %s", symbol, e)
 
     # при сотнях тикеров единичные сбои (новый листинг, таймаут) не считаем сбоем цикла
-    ok = errors <= max(2, len(symbols) // 10)
+    ok = f["errors"] <= max(2, len(symbols) // 10)
     if ok:
         watchdog.beat()
     elif watchdog.miss():
@@ -126,11 +190,14 @@ async def run_cycle(ctx):
             log.warning("journal resolve failed %s", symbol)
 
     log.info("cycle done: %d тикеров, %d пропущено, %d ошибок, %d алертов, %.0f сек",
-             len(symbols), skipped, errors, alerts, time.monotonic() - started)
+             len(symbols), f["skipped"], f["errors"], f["alerts"], time.monotonic() - started)
+    funnel_log.info(funnel_summary(f, len(symbols), near))
+    return f
 
 
 async def main():
     s = get_settings()
+    setup_funnel_file(s.funnel_log_path)
     storage = Storage(s.db_path)
     client = BinanceClient(s.binance_base_url, data_interval=s.data_request_interval,
                            funding_interval=s.funding_request_interval)
